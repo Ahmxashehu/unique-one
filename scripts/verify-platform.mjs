@@ -39,6 +39,9 @@ assert(globalLanguage.includes('if (next === "en")'), "switching back to English
 assert(globalLanguage.includes("if (translationUI) apply(document.body, next)"), "English restoration runs after translations have loaded");
 assert(globalLanguage.includes("revision !== languageRevision"), "rapid language changes ignore stale asynchronous translation imports");
 
+const serverSource = read("server.ts");
+assert(serverSource.includes("if (uid === customerId && !privilegedRefundAccess && !customerMayUseDirectRefund && !customerMayUseReturnRefund)"),
+  "Store refund customer eligibility must not be bypassed by a general manage:disputes permission");
 const backendSources = [
   ["server.ts", read("server.ts")],
   ["src/server/ajoRoutes.ts", read("src/server/ajoRoutes.ts")],
