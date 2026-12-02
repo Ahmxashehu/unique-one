@@ -4662,7 +4662,7 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
             resultingQuantity,
             quantity: requestedQuantity,
             businessId: typeof product.businessId === 'string' ? product.businessId : null,
-            branchId: typeof product.branchId === 'string' && product.branchId.trim() ? product.branchId.trim() : null,
+            branchId: firstLine.branchId,
             orderId: firstLine.orderId,
           });
         });
@@ -4699,7 +4699,7 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
             previousQuantity: product.previousQuantity,
             resultingQuantity: product.resultingQuantity,
             direction: 'out',
-            sourceId: uid + ':' + idempotencyKey,
+            sourceId: 'store-payment:' + idempotencyDocumentId(uid, idempotencyKey),
             sourceModule: 'unique_store.wallet_payment',
             actorUid: uid,
             orderId: product.orderId,
