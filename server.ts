@@ -4813,6 +4813,7 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         if (order.status !== 'pending') {
           return { orderId, cancelled: false, replayed: true };
         }
+        const now = Timestamp.now().toDate().toISOString();
         // Legacy pending orders already had stock deducted at order creation.
         // New Option A orders do not affect stock until payment, so cancellation
         // must not restore inventory for them.
@@ -4829,7 +4830,6 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
             quantities.set(productId, (quantities.get(productId) || 0) + quantity);
           }
           const productSnaps = await Promise.all(Array.from(quantities.keys()).map((id) => transaction.get(adminDb.collection('products').doc(id))));
-          const now = Timestamp.now().toDate().toISOString();
           productSnaps.forEach((snap, index) => {
             if (!snap.exists) throw new RequestValidationError('INVALID_REQUEST', 'A referenced product no longer exists; inventory reconciliation is required.');
             const product = snap.data() as Record<string, unknown>;
