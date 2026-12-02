@@ -39,6 +39,10 @@ assert(globalLanguage.includes('if (next === "en")'), "switching back to English
 assert(globalLanguage.includes("if (translationUI) apply(document.body, next)"), "English restoration runs after translations have loaded");
 assert(globalLanguage.includes("revision !== languageRevision"), "rapid language changes ignore stale asynchronous translation imports");
 
+const paySmallSmallRoutesSource = read("src/server/paySmallSmallRoutes.ts");
+assert(paySmallSmallRoutesSource.includes("doc(crypto.createHash('sha256').update(uid + '\\0' + idempotencyKey).digest('hex'))"), "Pay Small Small plan idempotency key uses unambiguous UID/key encoding");
+assert(paySmallSmallRoutesSource.includes("if (String(existing.uid || '') !== uid) throw new Error('IDEMPOTENCY_CONFLICT');"), "Pay Small Small plan replay verifies the stored owner");
+
 const backendSources = [
   ["server.ts", read("server.ts")],
   ["src/server/ajoRoutes.ts", read("src/server/ajoRoutes.ts")],
