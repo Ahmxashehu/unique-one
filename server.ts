@@ -4474,7 +4474,10 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         if (!snapshot.exists) return errorResponse(res, 'NOT_FOUND', 'One or more Store orders could not be found.');
         const order = snapshot.data() as Record<string, unknown>;
         if (order.customerId !== uid || order.currency !== 'NGN') return errorResponse(res, 'FORBIDDEN', 'You can only pay for your own NGN Store orders.');
-        if (order.status !== 'pending') return errorResponse(res, 'INVALID_REQUEST', 'One or more Store orders are no longer awaiting payment.');
+        // Do not reject completed orders here: a matching idempotency record
+        // must be allowed to replay the original successful payment response.
+        // New payment attempts are still required to see pending orders inside
+        // the authoritative Firestore transaction below.
         if (!isSafeFirebaseUid(order.sellerId) || !Number.isSafeInteger(Number(order.amountMinor)) || Number(order.amountMinor) <= 0) {
           return errorResponse(res, 'INVALID_REQUEST', 'One or more Store orders have invalid payment data.');
         }
