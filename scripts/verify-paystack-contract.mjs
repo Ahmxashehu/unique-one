@@ -18,6 +18,13 @@ const checks = [
   ["webhook captures raw request body", /rawBody/.test(routes) && /\/api\/paystack\/webhook/.test(server)],
   ["frontend validates Paystack checkout host before redirect", page.includes("checkout\\.paystack\\.com") && /window\.location\.assign\(data\.authorizationUrl\)/.test(page)],
   ["frontend asks server to verify returned reference", /\/api\/paystack\/verify\//.test(page)],
+
+  ["webhook ignores unrelated event types", /event\?\.event !== "charge\.success"/.test(routes)],
+  ["webhook validates reference before settlement", /!safeReference\(event\?\.data\?\.reference\)/.test(routes)],
+  ["webhook returns retryable failure when settlement fails", /catch \(error\)[\s\S]*?return res\.status\(503\)\.json\(\{ received: false \}\)/.test(routes)],
+  ["settlement rechecks deposit state inside Firestore transaction", /db\.runTransaction\(async transaction => \{[\s\S]*?currentDeposit\.status === "completed"/.test(routes)],
+  ["wallet credit and deposit completion share the same transaction", /transaction\.update\(walletRef,[\s\S]*?transaction\.update\(depositRef,/.test(routes)],
+  ["raw webhook body capture is registered before Paystack routes", server.indexOf('app.use(express.json(') < server.indexOf('registerPaystackRoutes(app, authenticate, adminDb)') && server.includes('rawBody?: Buffer')],
 ];
 
 for (const [label, passed] of checks) {
