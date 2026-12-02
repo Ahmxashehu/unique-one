@@ -4619,6 +4619,12 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         }
 
         const paidProductEntries = Array.from(paidProductQuantities.entries()).sort(([a], [b]) => a.localeCompare(b));
+        // Keep the complete atomic payment below Firestore's 500-write ceiling:
+        // at most 100 product updates + 100 movements, 50 orders, up to 50
+        // seller settlements/transaction triplets, wallets, idempotency and audit.
+        if (paidProductEntries.length > 100) {
+          throw new RequestValidationError('INVALID_REQUEST', 'Please split this large Store order into smaller payments.');
+        }
         const paidProductSnapshots = await Promise.all(paidProductEntries.map(([productId]) =>
           transaction.get(adminDb.collection('products').doc(productId))
         ));
