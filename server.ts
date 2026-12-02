@@ -4643,7 +4643,7 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
             const productBranchId = typeof product.branchId === 'string' && product.branchId.trim() ? product.branchId.trim() : null;
             if (String(product.sellerId || '') !== line.sellerId ||
                 productBusinessId !== line.businessId ||
-                productBranchId !== line.branchId ||
+                (productBranchId !== null && productBranchId !== line.branchId) ||
                 !Number.isSafeInteger(productPriceMinor) || productPriceMinor !== line.itemPriceMinor) {
               throw new RequestValidationError('INVALID_REQUEST', 'A Store product changed after the order was created. Please rebuild your order.');
             }
