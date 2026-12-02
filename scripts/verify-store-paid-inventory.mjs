@@ -15,6 +15,9 @@ assert.match(checkout, /inventoryAccountingMode:\s*'deduct_on_payment'/, 'new un
 assert.doesNotMatch(checkout, /recordStoreInventoryMovement|transaction\.update\(snapshot\.ref,\s*\{\s*quantity:/, 'order creation must not deduct stock or append a sale movement');
 
 const pay = server.slice(payStart, cancelStart);
+const earlyOrderValidation = pay.slice(0, pay.indexOf('const idempotencyRef = adminDb.collection(\'storePaymentIdempotency\')'));
+assert.doesNotMatch(earlyOrderValidation, /order\.status !== 'pending'/, 'completed orders must reach the idempotency replay check before status rejection');
+assert.match(pay, /const existing = await transaction\.get\(idempotencyRef\)[\s\S]*?return data\.result[\s\S]*?order\.status !== 'pending'/, 'payment retries must replay the original result before validating pending order state');
 assert.match(pay, /order\.inventoryAccountingMode !== 'deduct_on_payment'/, 'payment must preserve legacy order accounting');
 assert.match(pay, /transaction\.get\(adminDb\.collection\('products'\)\.doc\(productId\)\)/, 'payment must re-read current stock inside its transaction');
 assert.match(pay, /product\.quantity/, 'payment must validate the authoritative stock quantity');
