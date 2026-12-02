@@ -126,6 +126,7 @@ export default function PayPage() {
     if (!reference || !/^UP-PS-[A-Za-z0-9_-]{20,80}$/.test(reference)) return;
     let cancelled = false;
     const verifyReturn = async () => {
+      let verifiedSuccessfully = false;
       setFunding(true);
       setFundingMessage('Checking payment status with Paystack…');
       setFundingError('');
@@ -136,6 +137,7 @@ export default function PayPage() {
         });
         const data = await response.json().catch(() => ({})) as { ok?: boolean; error?: { message?: string }; payment?: { amountMinor?: number } };
         if (!response.ok || !data.ok) throw new Error(data.error?.message || 'Payment is not yet confirmed.');
+        verifiedSuccessfully = true;
         if (!cancelled) {
           setFundingMessage('Payment verified. Your wallet has been updated by the server.');
           setWalletRetry(value => value + 1);
@@ -145,10 +147,12 @@ export default function PayPage() {
       } finally {
         if (!cancelled) {
           setFunding(false);
-          const cleanUrl = new URL(window.location.href);
-          cleanUrl.searchParams.delete('reference');
-          cleanUrl.searchParams.delete('trxref');
-          window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+          if (verifiedSuccessfully) {
+            const cleanUrl = new URL(window.location.href);
+            cleanUrl.searchParams.delete('reference');
+            cleanUrl.searchParams.delete('trxref');
+            window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+          }
         }
       }
     };
