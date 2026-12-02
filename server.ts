@@ -4393,36 +4393,6 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         }
         const orderIds: string[] = [];
         const now = Timestamp.now().toDate().toISOString();
-        for (const [productId, requestedQuantity] of requestedByProduct) {
-          const snapshot = productSnapshots.get(productId);
-          if (!snapshot?.exists) throw new RequestValidationError('INVALID_REQUEST', 'A product in your cart is no longer available.');
-          const product = snapshot.data() || {};
-          const previousQuantity = Number(product.quantity);
-          const remainingQuantity = previousQuantity - requestedQuantity;
-          if (!Number.isSafeInteger(previousQuantity) || previousQuantity < 0 ||
-              !Number.isSafeInteger(requestedQuantity) || requestedQuantity <= 0 ||
-              !Number.isSafeInteger(remainingQuantity) || remainingQuantity < 0) {
-            throw new RequestValidationError('INVALID_REQUEST', 'Inventory data is invalid; checkout was not applied.');
-          }
-          transaction.update(snapshot.ref, {
-            quantity: remainingQuantity,
-            status: remainingQuantity === 0 ? 'out_of_stock' : product.status,
-            updatedAt: now,
-          });
-          recordStoreInventoryMovement(transaction, adminDb, {
-            productId,
-            movementType: 'checkout_reservation',
-            quantity: requestedQuantity,
-            previousQuantity,
-            resultingQuantity: remainingQuantity,
-            direction: 'out',
-            sourceId: uid + ':' + idempotencyKey,
-            sourceModule: 'unique_store.checkout',
-            actorUid: uid,
-            businessId: typeof product.businessId === 'string' ? product.businessId : null,
-            branchId: typeof product.branchId === 'string' && product.branchId.trim() ? product.branchId.trim() : null,
-          });
-        }
         for (const [, sellerItems] of groups) {
           const orderRef = adminDb.collection('orders').doc();
           const sellerId = sellerItems[0].sellerId;
@@ -4450,7 +4420,7 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
             businessId,
             ...(branchId ? { branchId } : {}),
             items, totalAmount, amountMinor: totalAmountMinor, currency: 'NGN',
-            status: 'pending', shippingAddress, createdAt: now, updatedAt: now,
+            status: 'pending', paymentStatus: 'unpaid', inventoryAccountingMode: 'deduct_on_payment', shippingAddress, createdAt: now, updatedAt: now,
           });
           orderIds.push(orderRef.id);
         }
@@ -4601,6 +4571,96 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
           throw new RequestValidationError('INVALID_REQUEST', 'The Store payment amount changed; please retry checkout.');
         }
 
+        // New orders use Option A: stock is deducted only inside the same
+        // Firestore transaction that posts the successful wallet payment.
+        // Orders without this marker are legacy orders whose stock was already
+        // deducted by the former checkout flow; do not deduct them twice.
+        const paidProductQuantities = new Map<string, number>();
+        const paidProductOrders = new Map<string, Array<{ orderId: string; sellerId: string; businessId: string; branchId: string | null; itemPriceMinor: number }>>();
+        for (const orderSnapshot of transactionOrderSnapshots) {
+          const order = orderSnapshot.data() as Record<string, unknown>;
+          if (order.inventoryAccountingMode !== undefined && order.inventoryAccountingMode !== 'deduct_on_payment') {
+            throw new RequestValidationError('INVALID_REQUEST', 'The order inventory accounting mode is invalid.');
+          }
+          if (order.inventoryAccountingMode !== 'deduct_on_payment') continue;
+          const orderId = String(order.id || orderSnapshot.id);
+          const sellerId = String(order.sellerId || '');
+          const businessId = typeof order.businessId === 'string' ? order.businessId : '';
+          const branchId = typeof order.branchId === 'string' && order.branchId.trim() ? order.branchId.trim() : null;
+          const items = Array.isArray(order.items) ? order.items : [];
+          let verifiedOrderTotalMinor = 0;
+          for (const itemValue of items) {
+            const item = itemValue as Record<string, unknown>;
+            const productId = typeof item.productId === 'string' ? item.productId.trim() : '';
+            const quantity = Number(item.quantity);
+            const price = Number(item.price);
+            const itemPriceMinor = Number.isFinite(price) ? Math.round(price * 100) : NaN;
+            if (!/^[A-Za-z0-9_-]{1,128}$/.test(productId) ||
+                !Number.isSafeInteger(quantity) || quantity <= 0 ||
+                !Number.isSafeInteger(itemPriceMinor) || itemPriceMinor <= 0 ||
+                Math.abs(price - itemPriceMinor / 100) > 1e-9) {
+              throw new RequestValidationError('INVALID_REQUEST', 'A Store order contains invalid product or quantity data.');
+            }
+            const lineTotalMinor = itemPriceMinor * quantity;
+            if (!Number.isSafeInteger(lineTotalMinor) || !Number.isSafeInteger(verifiedOrderTotalMinor + lineTotalMinor)) {
+              throw new RequestValidationError('INVALID_AMOUNT', 'The Store order amount is invalid.');
+            }
+            verifiedOrderTotalMinor += lineTotalMinor;
+            const nextQuantity = (paidProductQuantities.get(productId) || 0) + quantity;
+            if (!Number.isSafeInteger(nextQuantity)) throw new RequestValidationError('INVALID_REQUEST', 'The requested stock quantity is invalid.');
+            paidProductQuantities.set(productId, nextQuantity);
+            const lines = paidProductOrders.get(productId) || [];
+            lines.push({ orderId, sellerId, businessId, branchId, itemPriceMinor });
+            paidProductOrders.set(productId, lines);
+          }
+          if (verifiedOrderTotalMinor !== Number(order.amountMinor)) {
+            throw new RequestValidationError('INVALID_AMOUNT', 'A Store order total no longer matches its order items.');
+          }
+        }
+
+        const paidProductEntries = Array.from(paidProductQuantities.entries()).sort(([a], [b]) => a.localeCompare(b));
+        const paidProductSnapshots = await Promise.all(paidProductEntries.map(([productId]) =>
+          transaction.get(adminDb.collection('products').doc(productId))
+        ));
+        const paidProductsToUpdate: Array<{ ref: FirebaseFirestore.DocumentReference; productId: string; previousQuantity: number; resultingQuantity: number; quantity: number; businessId: string | null; branchId: string | null; orderId: string }> = [];
+        paidProductSnapshots.forEach((productSnapshot, index) => {
+          const [productId, requestedQuantity] = paidProductEntries[index];
+          if (!productSnapshot.exists) throw new RequestValidationError('NOT_FOUND', 'A Store product no longer exists.');
+          const product = productSnapshot.data() as Record<string, unknown>;
+          const previousQuantity = Number(product.quantity);
+          const resultingQuantity = previousQuantity - requestedQuantity;
+          if (product.status !== 'published' || product.currency !== 'NGN' ||
+              !Number.isSafeInteger(previousQuantity) || previousQuantity < 0 ||
+              !Number.isSafeInteger(requestedQuantity) || requestedQuantity <= 0 ||
+              !Number.isSafeInteger(resultingQuantity) || resultingQuantity < 0) {
+            throw new RequestValidationError('INVALID_REQUEST', 'Insufficient stock or product availability changed before payment.');
+          }
+          const lines = paidProductOrders.get(productId) || [];
+          for (const line of lines) {
+            const productPrice = Number(product.price);
+            const productPriceMinor = Number.isFinite(productPrice) ? Math.round(productPrice * 100) : NaN;
+            const productBusinessId = typeof product.businessId === 'string' ? product.businessId : '';
+            const productBranchId = typeof product.branchId === 'string' && product.branchId.trim() ? product.branchId.trim() : null;
+            if (String(product.sellerId || '') !== line.sellerId ||
+                productBusinessId !== line.businessId ||
+                productBranchId !== line.branchId ||
+                !Number.isSafeInteger(productPriceMinor) || productPriceMinor !== line.itemPriceMinor) {
+              throw new RequestValidationError('INVALID_REQUEST', 'A Store product changed after the order was created. Please rebuild your order.');
+            }
+          }
+          const firstLine = lines[0];
+          paidProductsToUpdate.push({
+            ref: productSnapshot.ref,
+            productId,
+            previousQuantity,
+            resultingQuantity,
+            quantity: requestedQuantity,
+            businessId: typeof product.businessId === 'string' ? product.businessId : null,
+            branchId: typeof product.branchId === 'string' && product.branchId.trim() ? product.branchId.trim() : null,
+            orderId: firstLine.orderId,
+          });
+        });
+
         const walletRefs = Array.from(transactionSellerTotalsMinor.keys()).map((sellerId) => adminDb.collection('wallets').doc(sellerId));
         const customerWalletRef = adminDb.collection('wallets').doc(uid);
         const snapshots = await Promise.all([transaction.get(customerWalletRef), ...walletRefs.map((ref) => transaction.get(ref))]);
@@ -4620,6 +4680,27 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         });
 
         const now = Timestamp.now();
+        for (const product of paidProductsToUpdate) {
+          transaction.update(product.ref, {
+            quantity: product.resultingQuantity,
+            status: product.resultingQuantity === 0 ? 'out_of_stock' : 'published',
+            updatedAt: now.toDate().toISOString(),
+          });
+          recordStoreInventoryMovement(transaction, adminDb, {
+            productId: product.productId,
+            movementType: 'wallet_paid_sale',
+            quantity: product.quantity,
+            previousQuantity: product.previousQuantity,
+            resultingQuantity: product.resultingQuantity,
+            direction: 'out',
+            sourceId: uid + ':' + idempotencyKey,
+            sourceModule: 'unique_store.wallet_payment',
+            actorUid: uid,
+            orderId: product.orderId,
+            businessId: product.businessId,
+            branchId: product.branchId,
+          });
+        }
         const paymentTransactionIds: string[] = [];
         const paymentTransactionIdsByOrder = new Map<string, string[]>();
         for (const snapshot of transactionOrderSnapshots) {
@@ -4726,47 +4807,53 @@ function parseAiLocation(value: unknown): { latitude: number; longitude: number;
         if (order.status !== 'pending') {
           return { orderId, cancelled: false, replayed: true };
         }
-        const items = Array.isArray(order.items) ? order.items : [];
-        const quantities = new Map<string, number>();
-        for (const item of items) {
-          if (!item || typeof item !== 'object') throw new RequestValidationError('INVALID_REQUEST', 'The Store order contains invalid inventory data.');
-          const productId = typeof (item as any).productId === 'string' ? (item as any).productId : '';
-          const quantity = Number((item as any).quantity);
-          if (!productId || !Number.isSafeInteger(quantity) || quantity <= 0) {
-            throw new RequestValidationError('INVALID_REQUEST', 'The Store order contains invalid inventory data.');
+        // Legacy pending orders already had stock deducted at order creation.
+        // New Option A orders do not affect stock until payment, so cancellation
+        // must not restore inventory for them.
+        if (order.inventoryAccountingMode !== 'deduct_on_payment') {
+          const items = Array.isArray(order.items) ? order.items : [];
+          const quantities = new Map<string, number>();
+          for (const item of items) {
+            if (!item || typeof item !== 'object') throw new RequestValidationError('INVALID_REQUEST', 'The Store order contains invalid inventory data.');
+            const productId = typeof (item as any).productId === 'string' ? (item as any).productId : '';
+            const quantity = Number((item as any).quantity);
+            if (!productId || !Number.isSafeInteger(quantity) || quantity <= 0) {
+              throw new RequestValidationError('INVALID_REQUEST', 'The Store order contains invalid inventory data.');
+            }
+            quantities.set(productId, (quantities.get(productId) || 0) + quantity);
           }
-          quantities.set(productId, (quantities.get(productId) || 0) + quantity);
+          const productSnaps = await Promise.all(Array.from(quantities.keys()).map((id) => transaction.get(adminDb.collection('products').doc(id))));
+          const now = Timestamp.now().toDate().toISOString();
+          productSnaps.forEach((snap, index) => {
+            if (!snap.exists) throw new RequestValidationError('INVALID_REQUEST', 'A referenced product no longer exists; inventory reconciliation is required.');
+            const product = snap.data() as Record<string, unknown>;
+            const currentQuantity = Number(product.quantity);
+            const restoreQuantity = quantities.get(Array.from(quantities.keys())[index]) || 0;
+            const restoredQuantity = currentQuantity + restoreQuantity;
+            if (!Number.isSafeInteger(currentQuantity) || currentQuantity < 0 || !Number.isSafeInteger(restoreQuantity) || restoreQuantity <= 0 || !Number.isSafeInteger(restoredQuantity)) {
+              throw new RequestValidationError('INVALID_REQUEST', 'Inventory data is invalid; cancellation was not applied.');
+            }
+            transaction.update(snap.ref, {
+              quantity: restoredQuantity,
+              status: product.status === 'out_of_stock' ? 'published' : product.status,
+              updatedAt: now,
+            });
+            recordStoreInventoryMovement(transaction, adminDb, {
+              productId: Array.from(quantities.keys())[index],
+              movementType: 'order_cancellation_release',
+              quantity: restoreQuantity,
+              previousQuantity: currentQuantity,
+              resultingQuantity: restoredQuantity,
+              direction: 'in',
+              sourceId: orderId,
+              sourceModule: 'unique_store.cancellation',
+              actorUid: uid,
+              orderId,
+              businessId: typeof order.businessId === 'string' ? order.businessId : null,
+            });
+          });
+  
         }
-        const productSnaps = await Promise.all(Array.from(quantities.keys()).map((id) => transaction.get(adminDb.collection('products').doc(id))));
-        const now = Timestamp.now().toDate().toISOString();
-        productSnaps.forEach((snap, index) => {
-          if (!snap.exists) throw new RequestValidationError('INVALID_REQUEST', 'A referenced product no longer exists; inventory reconciliation is required.');
-          const product = snap.data() as Record<string, unknown>;
-          const currentQuantity = Number(product.quantity);
-          const restoreQuantity = quantities.get(Array.from(quantities.keys())[index]) || 0;
-          const restoredQuantity = currentQuantity + restoreQuantity;
-          if (!Number.isSafeInteger(currentQuantity) || currentQuantity < 0 || !Number.isSafeInteger(restoreQuantity) || restoreQuantity <= 0 || !Number.isSafeInteger(restoredQuantity)) {
-            throw new RequestValidationError('INVALID_REQUEST', 'Inventory data is invalid; cancellation was not applied.');
-          }
-          transaction.update(snap.ref, {
-            quantity: restoredQuantity,
-            status: product.status === 'out_of_stock' ? 'published' : product.status,
-            updatedAt: now,
-          });
-          recordStoreInventoryMovement(transaction, adminDb, {
-            productId: Array.from(quantities.keys())[index],
-            movementType: 'order_cancellation_release',
-            quantity: restoreQuantity,
-            previousQuantity: currentQuantity,
-            resultingQuantity: restoredQuantity,
-            direction: 'in',
-            sourceId: orderId,
-            sourceModule: 'unique_store.cancellation',
-            actorUid: uid,
-            orderId,
-            businessId: typeof order.businessId === 'string' ? order.businessId : null,
-          });
-        });
         transaction.update(orderRef, {
           status: 'cancelled',
           paymentStatus: 'unpaid',
