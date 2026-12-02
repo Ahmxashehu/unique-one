@@ -4,6 +4,7 @@ import type { Firestore, Transaction } from 'firebase-admin/firestore';
 
 export type StoreInventoryMovementType =
   | 'checkout_reservation'
+  | 'wallet_paid_sale'
   | 'order_cancellation_release'
   | 'reservation_expiry_release'
   | 'return_received_quarantine'
@@ -62,6 +63,7 @@ export function recordStoreInventoryMovement(
   const resultingQuarantineQuantity = input.resultingQuarantineQuantity;
   const expectedDirection: Record<StoreInventoryMovementType, StoreInventoryMovementInput['direction'][]> = {
     checkout_reservation: ['out'],
+    wallet_paid_sale: ['out'],
     order_cancellation_release: ['in'],
     reservation_expiry_release: ['in'],
     return_received_quarantine: ['quarantine_in'],
